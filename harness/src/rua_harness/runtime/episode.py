@@ -97,6 +97,7 @@ class Settings:
     #: the depth pictures
     depth: bool = False
     request_timeout_s: float = 900.0
+    first_content_timeout_s: float = 0.0
     #: stream the replies (the gateway allows each user only a few non-streaming requests a minute)
     stream: bool = True
     #: only for a self-hosted Qwen on vLLM (api openai): send each reply's reasoning back with it in the
@@ -204,12 +205,15 @@ class Episode:
                                             ca_file=s.ca_file or None)
         elif s.api == "openai":
             gateway_type = Gateway
+            stream_options = {}
             if s.responses:
                 from .responses import ResponsesGateway
                 gateway_type = ResponsesGateway
+                stream_options["first_content_timeout_s"] = s.first_content_timeout_s
             self.gateway = gateway_type(s.api_base, s.api_key(), s.model, reasoning_effort=s.reasoning_effort,
                                    max_tokens=s.max_tokens, request_timeout_s=s.request_timeout_s, stream=s.stream,
-                                   log=self.rec.event, ca_file=s.ca_file or None, proxy=s.api_proxy or None)
+                                   log=self.rec.event, ca_file=s.ca_file or None, proxy=s.api_proxy or None,
+                                   **stream_options)
         else:
             raise ValueError(f"unknown api {s.api!r}: use openai or anthropic")
         self.kernel = Kernel(self.rec.workspace, session.dispatch, cpu_s=s.cell_cpu_s, idle_s=s.cell_idle_s,
@@ -244,8 +248,42 @@ class Episode:
             if dropped:
                 self.rec.event({"kind": "pictures_dropped", "numbers": dropped, "total": self.conv.dropped,
                                 "thinking_cleared": self.conv.thinking_cleared})
+            wire = self.conv.wire()
+            prompt_msgs = []
+            prompt_images = 0
+            for m in wire:
+                role = m.get("role", "")
+                content = m.get("content")
+                if isinstance(content, list):
+                    texts = []
+                    image_urls = []
+                    for p in content:
+                        if p.get("type") == "text":
+                            texts.append(p.get("text", ""))
+                        elif p.get("type") == "image_url":
+                            url = (p.get("image_url") or {}).get("url") or ""
+                            if url:
+                                image_urls.append(url)
+                    imgs = len(image_urls)
+                    prompt_images += imgs
+                    text_body = "\n".join(t for t in texts if t)
+                else:
+                    imgs = 0
+                    image_urls = []
+                    text_body = str(content or "")
+                entry = {"role": role, "text": text_body, "images": imgs}
+                if image_urls:
+                    entry["image_urls"] = image_urls
+                if m.get("tool_calls"):
+                    entry["tool_calls"] = [
+                        {"name": tc.get("function", {}).get("name", ""), "arguments": tc.get("function", {}).get("arguments", "")}
+                        for tc in m["tool_calls"]
+                    ]
+                prompt_msgs.append(entry)
+            self.rec.event({"kind": "request_prompt", "turn": self.turns + 1, "messages": prompt_msgs,
+                            "images": prompt_images})
             try:
-                reply = self.gateway.ask(self.conv.wire(), self.tools, deadline=self.deadline,
+                reply = self.gateway.ask(wire, self.tools, deadline=self.deadline,
                                          stop=lambda: self.session.over)
             except GatewayError as exc:
                 self.end = {"time": "time_limit", "stopped": "episode_over"}.get(exc.kind, "gateway_error")
@@ -260,6 +298,7 @@ class Episode:
                                 reply.reasoning if self.s.history_reasoning and self.s.api == "openai" else None)
             self.rec.event({"kind": "reply", "turn": self.turns, "text": reply.text,
                             "reasoning": reply.reasoning, "calls": [c["function"]["name"] for c in calls],
+                            "call_details": [{"name": c["function"]["name"], "arguments": c["function"]["arguments"]} for c in calls],
                             "finish_reason": reply.finish_reason, "usage": reply.usage,
                             "seconds": round(reply.seconds, 2), "attempts": reply.attempts})
             if not calls:

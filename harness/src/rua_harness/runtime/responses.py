@@ -2,22 +2,25 @@
 from __future__ import annotations
 
 import json
+import ssl
 import time
 
 import httpx
 
-from .llm import Gateway, _lines, _sse_data, _whole
+from .llm import Gateway, _whole
 
 
 class ResponsesGateway(Gateway):
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args, first_content_timeout_s=None, **kwargs):
         super().__init__(*args, **kwargs)
+        self.first_content_timeout_s = first_content_timeout_s
         self.url = self.url.removesuffix('/chat/completions') + '/responses'
         # Assistant ordinal -> original output, including encrypted reasoning.
         self.outputs = []
 
     def settings(self):
-        return {**super().settings(), "api": "responses", "store": False}
+        return {**super().settings(), "api": "responses", "store": False,
+                "first_content_timeout_s": self.first_content_timeout_s}
 
     def body(self, messages, tools):
         items = []
@@ -57,7 +60,7 @@ class ResponsesGateway(Gateway):
             body.update(tools=[{'type': 'function', **t['function'], 'strict': False} for t in tools],
                         tool_choice='auto')
         if self.reasoning_effort:
-            body['reasoning'] = {'effort': self.reasoning_effort}
+            body['reasoning'] = {'effort': self.reasoning_effort, 'summary': 'auto'}
         if self.max_tokens:
             body['max_output_tokens'] = self.max_tokens
         return body
@@ -103,27 +106,75 @@ class ResponsesGateway(Gateway):
             return self._convert(data) if status == 200 else (status, data, error)
         started = time.monotonic()
         first_s = None
-        final = None
+        timings = {}
+        first_limit = min(self.first_content_timeout_s, timeout_s) if self.first_content_timeout_s else timeout_s
+        stream_timeout = httpx.Timeout(
+            connect=min(10.0, timeout_s),
+            read=max(1.0, float(first_limit)),
+            write=min(30.0, timeout_s),
+            pool=min(10.0, timeout_s),
+        )
         try:
-            with self._http.stream('POST', self.url, content=payload, timeout=timeout_s) as response:
+            with self._http.stream('POST', self.url, content=payload, timeout=stream_timeout) as response:
                 if response.status_code != 200 or 'event-stream' not in response.headers.get('content-type', ''):
                     response.read()
                     status, data, error = _whole(response)
                     return self._convert(data) if status == 200 else (status, data, error)
-                for raw in _sse_data(_lines(response.iter_bytes())):
+                self.log({'kind': 'request_stream', 'stage': 'headers'})
+                data = []
+                for line in response.iter_lines():
+                    if self._aborted:
+                        return 0, None, 'Stopped'
+                    elapsed = time.monotonic() - started
+                    if elapsed > timeout_s:
+                        return 0, None, 'ReadTimeout: Responses request exceeded its time limit'
+                    if line.startswith('data:'):
+                        data.append(line[5:].removeprefix(' '))
+                    if line or not data:
+                        continue
+                    raw = '\n'.join(data)
+                    data.clear()
                     if raw == '[DONE]':
                         continue
                     event = json.loads(raw)
-                    first_s = first_s if first_s is not None else time.monotonic() - started
-                    if event.get('type') in ('response.completed', 'response.incomplete'):
-                        final = event['response']
-                    elif event.get('type') in ('error', 'response.failed'):
+                    kind = event.get('type', '')
+                    delta = event.get('delta')
+                    if first_s is None:
+                        first_s = elapsed
+                        self.log({'kind': 'request_stream', 'stage': 'first_event', 'first_s': round(elapsed, 2)})
+                    if 'first_content_s' not in timings and kind in (
+                        'response.output_text.delta', 'response.function_call_arguments.delta',
+                        'response.reasoning_summary_text.delta', 'response.refusal.delta',
+                    ) and delta:
+                        timings['first_content_s'] = round(elapsed, 2)
+                        self.log({'kind': 'request_stream', 'stage': 'content', **timings})
+                    if kind == 'response.output_item.added':
+                        item = event.get('item') or {}
+                        if item.get('type') == 'function_call' and item.get('name'):
+                            self.log({'kind': 'request_call_start', 'name': item['name']})
+                    if kind == 'response.reasoning_summary_text.delta' and delta:
+                        self.log({'kind': 'request_reasoning_delta', 'text': delta})
+                    if kind in ('response.output_text.delta', 'response.refusal.delta') and delta:
+                        self.log({'kind': 'request_text_delta', 'text': delta})
+                    if kind == 'response.function_call_arguments.delta' and delta:
+                        self.log({'kind': 'request_call_delta', 'text': delta})
+                    if kind in ('response.completed', 'response.incomplete'):
+                        timings['stream_end_s'] = round(elapsed, 2)
+                        self.log({'kind': 'request_stream', 'stage': 'ending', **timings})
+                        status, answer, error = self._convert(event['response'], first_s)
+                        if status == 200:
+                            answer.update(timings)
+                        return status, answer, error
+                    if kind in ('error', 'response.failed'):
                         return 0, None, str(event)[:500]
-                    if time.monotonic() - started > timeout_s:
-                        break
-        except (httpx.HTTPError, ValueError) as exc:
-            if final is None:
-                return 0, None, f'{type(exc).__name__}: {exc}'
-        if final is None:
-            return 0, None, 'Responses stream ended without a completed response'
-        return self._convert(final, first_s)
+                    if 'first_content_s' not in timings and first_limit and elapsed > first_limit:
+                        return 0, None, 'FirstContentTimeout: No model content arrived before the deadline'
+        except httpx.ReadTimeout:
+            if 'first_content_s' not in timings and self.first_content_timeout_s:
+                return 0, None, 'FirstContentTimeout: No model content arrived before the deadline'
+            return 0, None, 'ReadTimeout: Responses stream stalled before completion'
+        except (httpx.HTTPError, ssl.SSLError, ValueError, RuntimeError, OSError) as exc:
+            if self._aborted:
+                return 0, None, 'Stopped'
+            return 0, None, f'{type(exc).__name__}: {exc}'
+        return 0, None, 'Responses stream ended without a completed response'

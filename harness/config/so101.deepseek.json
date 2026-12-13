@@ -1,0 +1,19 @@
+{
+  "api": "openai",
+  "api_base": "https://api.deepseek.com/v1",
+  "api_key_file": "/home/zju/Fast-RUA/harness/config/.deepseek-api-key",
+  "model": "deepseek-chat",
+  "responses": false,
+  "first_content_timeout_s": 60.0,
+  "request_timeout_s": 120.0,
+  "stream": true,
+  "sam3_url": "",
+  "skills": false,
+  "ladder": false,
+  "reasoning_effort": "",
+  "images_max": 8,
+  "images_low": 6,
+  "max_turns": 40,
+  "max_tokens": 4096,
+  "jpeg_quality": 82
+}

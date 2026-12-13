@@ -1,0 +1,39 @@
+{
+  "bridge_url": "http://192.168.1.89:18510",
+  "timeout_s": 30.0,
+  "min_z_m": -0.040,
+  "gripper_max_opening": 0.65,
+  "default_speed_rad_s": 0.45,
+  "max_image_width": 640,
+  "vla_only": false,
+  "auto_attach_after_policy": true,
+  "ready_xyz": [0.20, 0.0, 0.10],
+  "ready_pitch_deg": -75.0,
+  "kinematics": {
+    "r0": 0.0388,
+    "z0": 0.1160,
+    "l1": 0.1160,
+    "l2": 0.1349,
+    "l3": 0.1550,
+    "pan_sign": -1.0
+  },
+  "policy": {
+    "enabled": true,
+    "name": "pi05",
+    "host": "192.168.1.66",
+    "port": 8010,
+    "max_velocity": 0.8,
+    "max_step": 0.08,
+    "max_accel": 4.0,
+    "blend_steps": 3,
+    "hz": 30.0,
+    "command_hz": 60.0,
+    "infer_lead_steps": 3,
+    "tasks": [
+      "Pick up the right bread and place it into the plate",
+      "Pick up the middle bread and place it into the plate",
+      "Pick up the left bread and place it into the plate",
+      "Place all the bread on the table into the plate on the right"
+    ]
+  }
+}

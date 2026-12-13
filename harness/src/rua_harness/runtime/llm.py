@@ -37,6 +37,8 @@ import httpx
 RATE_PAUSE = (5.0, 2.0, 120.0)
 #: Pauses after a transient failure: start, factor, ceiling (seconds).
 RETRY_PAUSE = (2.0, 2.0, 60.0)
+#: A first-content timeout has already waited for the initial response.
+FIRST_CONTENT_RETRY_PAUSE = (0.5, 2.0, 2.0)
 #: Pauses while the account is out of credit: start, factor, ceiling (seconds); and the longest such
 #: wait for one reply before giving up (seconds).
 BILLING_PAUSE = (4.0, 1.5, 60.0)
@@ -96,12 +98,23 @@ class Gateway:
         self.lost_s = 0.0  # seconds spent on failed attempts and the pauses after them
         # ca_file: a private CA the gateway's certificate is signed with (else the usual ones)
         verify = ssl.create_default_context(cafile=str(Path(ca_file).expanduser())) if ca_file else True
-        self._http = httpx.Client(
-            headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-            timeout=None, trust_env=False, verify=verify, proxy=proxy)
+        self._http_options = {
+            "headers": {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+            "timeout": None, "trust_env": False, "verify": verify, "proxy": proxy,
+        }
+        self._http = httpx.Client(**self._http_options)
+        self._aborted = False
 
     def close(self) -> None:
         self._http.close()
+
+    def abort(self) -> None:
+        """Immediately abort any in-flight HTTP request by closing the client."""
+        self._aborted = True
+        try:
+            self._http.close()
+        except Exception:
+            pass
 
     def settings(self) -> dict[str, Any]:
         """What every request carries besides the conversation (for the record)."""
@@ -135,13 +148,16 @@ class Gateway:
         t_first = time.monotonic()
         while True:
             left = deadline - time.monotonic()
-            if stop():
+            if stop() or self._aborted:
                 raise GatewayError("stopped while waiting for the model", "stopped")
             if left <= 1.0:
                 raise GatewayError("out of time before the model answered", "time")
             attempts += 1
             t0 = time.monotonic()
+            self.log({"kind": "request_start", "attempt": attempts})
             status, data, problem = self._post(payload, min(self.request_timeout_s, left))
+            if stop() or self._aborted:
+                raise GatewayError("stopped while waiting for the model", "stopped")
             took = time.monotonic() - t0
             event = {"kind": "request", "attempt": attempts, "status": status, "seconds": round(took, 2),
                      "bytes": len(payload)}
@@ -151,8 +167,9 @@ class Gateway:
                 if message.get("model"):  # the model that answered, when the gateway says
                     event["model"] = message["model"]
                 event.update(usage=usage, finish_reason=data["choices"][0].get("finish_reason"))
-                if "first_s" in data:  # streamed: when the first piece came (the model's thinking time)
-                    event["first_s"] = data["first_s"]
+                for key in ("first_s", "first_content_s", "stream_end_s"):
+                    if key in data:
+                        event[key] = data[key]
                 self.log(event)
                 content = message.get("content")
                 return Reply(text=content if isinstance(content, str) else "",
@@ -165,6 +182,7 @@ class Gateway:
             event["error"] = (problem or "")[:500]
             self.log(event)
             self.lost_s += took
+            error_type = (problem or "").partition(":")[0] if status == 0 else ""
             if status == 429:
                 limited += 1
                 pause = _pause(RATE_PAUSE, limited)
@@ -180,11 +198,15 @@ class Gateway:
                 if failures > self.retries:
                     raise GatewayError(f"the gateway failed {failures} times; last: {status} {problem}", "failing",
                                        status)
-                pause = _pause(RETRY_PAUSE, failures)
+                retry_pause = FIRST_CONTENT_RETRY_PAUSE if error_type == "FirstContentTimeout" else RETRY_PAUSE
+                pause = _pause(retry_pause, failures)
             else:
                 raise GatewayError(f"the gateway refused the request: {status} {problem}", "refused", status)
             t_pause = time.monotonic()
-            self._sleep(min(pause, max(0.0, deadline - time.monotonic() - 1.0)), stop)
+            pause = min(pause, max(0.0, deadline - t_pause - 1.0))
+            self.log({"kind": "request_retry", "attempt": attempts, "status": status, "wait_s": round(pause, 2),
+                      "error_type": error_type})
+            self._sleep(pause, stop)
             self.lost_s += time.monotonic() - t_pause
 
     def _post(self, payload: bytes, timeout_s: float) -> tuple[int, Any, str | None]:
@@ -194,7 +216,9 @@ class Gateway:
             return self._post_stream(payload, timeout_s)
         try:
             response = self._http.post(self.url, content=payload, timeout=timeout_s)
-        except httpx.HTTPError as exc:
+        except (httpx.HTTPError, RuntimeError, OSError) as exc:
+            if self._aborted:
+                return 0, None, "Stopped"
             return 0, None, f"{type(exc).__name__}: {exc}"
         return _whole(response)
 
@@ -202,32 +226,47 @@ class Gateway:
         t0 = time.monotonic()
         parts = self.pieces()
         done = False
+        timings = {}
         try:
             with self._http.stream("POST", self.url, content=payload, timeout=timeout_s) as response:
                 if response.status_code != 200 or "event-stream" not in response.headers.get("content-type", ""):
                     response.read()
                     return _whole(response)
+                self.log({"kind": "request_stream", "stage": "headers"})
                 # The body is read to its end, past [DONE] (as the OpenAI SDK does): the gateway logs a
                 # stream the client closes before the server ends it as failed, complete answer or not.
                 for data in _sse_data(_lines(response.iter_bytes())):
+                    if self._aborted:
+                        return 0, None, "Stopped"
                     if done:
                         if time.monotonic() - t0 > timeout_s:
                             break
                         continue
                     if data == "[DONE]":
                         done = True
+                        timings["stream_end_s"] = round(time.monotonic() - t0, 2)
+                        self.log({"kind": "request_stream", "stage": "ending", **timings})
                         continue
                     if parts.first_s is None:
                         parts.first_s = time.monotonic() - t0
+                        self.log({"kind": "request_stream", "stage": "first_event", "first_s": round(parts.first_s, 2)})
                     failed = parts.add(data)
                     if failed:
                         return failed
+                    if "first_content_s" not in timings and (any(parts.text) or any(parts.reasoning) or parts.calls):
+                        timings["first_content_s"] = round(time.monotonic() - t0, 2)
+                        self.log({"kind": "request_stream", "stage": "content", **timings})
                     if time.monotonic() - t0 > timeout_s:
                         return 0, None, f"the answer was still coming after {timeout_s:.0f}s"
-        except httpx.HTTPError as exc:
+        except (httpx.HTTPError, RuntimeError, OSError) as exc:
+            if self._aborted:
+                return 0, None, "Stopped"
             if not done:  # a broken tail after [DONE] leaves the answer whole
                 return 0, None, f"{type(exc).__name__}: {exc}"
-        return parts.answer()
+        status, answer, problem = parts.answer()
+        if status == 200:
+            answer.update(timings)
+        return status, answer, problem
 
     @staticmethod
     def _out_of_credit(problem: str | None) -> bool:

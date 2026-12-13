@@ -1,0 +1,19 @@
+{
+  "api": "openai",
+  "api_base": "https://cfapi.dieqiyun.top/v1",
+  "api_key_file": "~/.config/rua_harness/api-key",
+  "model": "gpt-6.2-astra",
+  "responses": true,
+  "first_content_timeout_s": 90.0,
+  "request_timeout_s": 180.0,
+  "stream": true,
+  "sam3_url": "",
+  "skills": false,
+  "ladder": false,
+  "reasoning_effort": "xhigh",
+  "images_max": 12,
+  "images_low": 8,
+  "max_turns": 40,
+  "max_tokens": 8192,
+  "jpeg_quality": 82
+}

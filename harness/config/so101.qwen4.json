@@ -1,0 +1,16 @@
+{
+  "api": "openai",
+  "api_base": "http://127.0.0.1:8080/v1",
+  "model": "qwen4-35b-a3b-compact",
+  "responses": false,
+  "stream": true,
+  "sam3_url": "",
+  "skills": false,
+  "ladder": false,
+  "reasoning_effort": "low",
+  "images_max": 6,
+  "images_low": 4,
+  "max_turns": 40,
+  "max_tokens": 1024,
+  "jpeg_quality": 78
+}
